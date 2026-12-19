@@ -1,0 +1,171 @@
+# Nightly backup of the Prospectus production database to S3-compatible
+# storage outside Supabase (Backblaze B2 or Cloudflare R2: both have a free
+# 10 GB tier and speak the same S3 API, so only the secrets differ).
+#
+# This repo is PUBLIC on purpose: GitHub Actions is free in public repos and
+# does not use the account's monthly minutes, which run out mid-month and
+# stopped every private job in Nov and Dec 2026. So the repo holds this file
+# and the README, and nothing else: no app code, no data, no keys.
+#
+# Safe in public because:
+#   - every credential is a repository secret (never printed; GitHub masks it),
+#     and the database host and user are masked as well before anything runs;
+#   - the dump is encrypted with `age` to a PUBLIC key before it leaves the
+#     runner, and goes to a private bucket, never to a public artifact;
+#   - there is no pull_request trigger, so a fork can never run this with the
+#     secrets. Only the owner can start it by hand.
+#
+# Schedule: every night at 02:30 SAST, and through January (results season)
+# every 6 hours, so a bad morning loses at most a few hours of sign-ups.
+#
+# Each backup holds the database AND the files uploaded to Supabase Storage,
+# because Supabase's database backups leave the files out.
+#
+# Secrets (Settings -> Secrets and variables -> Actions), see README.md:
+#   SUPABASE_DB_URL       Supabase Session pooler connection string (port 5432)
+#   BACKUP_AGE_RECIPIENT  age public key, starts "age1"
+#   S3_ENDPOINT           e.g. https://s3.eu-central-003.backblazeb2.com (B2)
+#                         or https://<account-id>.r2.cloudflarestorage.com (R2)
+#   S3_REGION             B2: the region in the endpoint (eu-central-003); R2: auto
+#   S3_BUCKET             bucket name
+#   S3_ACCESS_KEY_ID      a key that can only write to this bucket
+#   S3_SECRET_ACCESS_KEY
+#   SUPABASE_S3_ENDPOINT  Supabase Storage S3 endpoint (Storage -> S3 settings)
+#   SUPABASE_S3_REGION    the region shown there
+#   SUPABASE_S3_ACCESS_KEY_ID      Supabase Storage S3 access key
+#   SUPABASE_S3_SECRET_ACCESS_KEY
+name: Nightly database backup
+
+on:
+  schedule:
+    - cron: '30 0 * * *' # 02:30 SAST, every night
+    - cron: '30 6,12,18 * 1 *' # 08:30, 14:30 and 20:30 SAST, January only
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write # only for the keep-alive step at the end
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SUPABASE_CLI_VERSION: 2.122.1
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      BACKUP_AGE_RECIPIENT: ${{ secrets.BACKUP_AGE_RECIPIENT }}
+      S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: ${{ secrets.S3_REGION }}
+      # Newer AWS CLIs add checksum headers by default; send them only when
+      # the operation needs them, so B2's and R2's S3 APIs accept the upload.
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      SUPABASE_S3_ENDPOINT: ${{ secrets.SUPABASE_S3_ENDPOINT }}
+      SUPABASE_S3_REGION: ${{ secrets.SUPABASE_S3_REGION }}
+      SUPABASE_S3_ACCESS_KEY_ID: ${{ secrets.SUPABASE_S3_ACCESS_KEY_ID }}
+      SUPABASE_S3_SECRET_ACCESS_KEY: ${{ secrets.SUPABASE_S3_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Secrets are set (and the database address is masked)
+        run: |
+          missing=0
+          for v in SUPABASE_DB_URL S3_ENDPOINT S3_BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION; do
+            [ -n "${!v}" ] || { echo "::error::$v is not set (README.md)"; missing=1; }
+          done
+          case "$BACKUP_AGE_RECIPIENT" in
+            age1*) ;;
+            *) echo "::error::BACKUP_AGE_RECIPIENT is not an age public key (README.md)"; missing=1 ;;
+          esac
+          [ "$missing" = 0 ] || exit 1
+          # The logs of a public repo are public: hide the host, user and
+          # account ID even inside error messages.
+          rest="${SUPABASE_DB_URL#*://}"; userinfo="${rest%@*}"; hostport="${rest##*@}"
+          echo "::add-mask::${userinfo%%:*}"
+          echo "::add-mask::${userinfo#*:}"
+          echo "::add-mask::${hostport%%[:/]*}"
+          ep_host="${S3_ENDPOINT#*://}"; echo "::add-mask::${ep_host%%/*}"
+          if [ -n "$SUPABASE_S3_ENDPOINT" ]; then sb_host="${SUPABASE_S3_ENDPOINT#*://}"; echo "::add-mask::${sb_host%%/*}"; fi
+          echo "::add-mask::$S3_BUCKET"
+
+      - name: Install age
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq age
+
+      - name: Dump roles, schema and data
+        run: |
+          mkdir -p dump
+          cli="npx --yes supabase@${SUPABASE_CLI_VERSION}"
+          $cli db dump --db-url "$SUPABASE_DB_URL" -f dump/roles.sql --role-only
+          $cli db dump --db-url "$SUPABASE_DB_URL" -f dump/schema.sql
+          $cli db dump --db-url "$SUPABASE_DB_URL" -f dump/data.sql --use-copy --data-only
+          wc -c dump/*.sql
+
+      # A dump that "succeeds" with nothing in it is the failure this replaces
+      # (the old job uploaded an empty schema folder for months), so check it.
+      - name: The dump holds real data
+        run: |
+          for f in roles schema data; do
+            test -s "dump/$f.sql" || { echo "::error::dump/$f.sql is empty"; exit 1; }
+          done
+          grep -Eq 'CREATE TABLE .*"?public"?\."?programmes"? ' dump/schema.sql || { echo "::error::schema has no public.programmes"; exit 1; }
+          grep -Eq '^COPY "?public"?\."?programmes"? ' dump/data.sql || { echo "::error::data has no programmes rows"; exit 1; }
+          if grep -Eq '^COPY "?auth"?\."?users"? ' dump/data.sql; then echo "AUTH_USERS=yes" >> "$GITHUB_ENV"; fi
+
+      # Files in Supabase Storage (documents learners upload). Supabase's own
+      # backups skip them, so they go into the same encrypted archive.
+      - name: Copy uploaded files
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SUPABASE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SUPABASE_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.SUPABASE_S3_REGION }}
+        run: |
+          if [ -z "$SUPABASE_S3_ENDPOINT" ] || [ -z "$AWS_ACCESS_KEY_ID" ]; then
+            echo "::warning::Supabase Storage keys are not set, so uploaded files are not in this backup (README.md)"
+            exit 0
+          fi
+          mkdir -p dump/storage
+          for b in $(aws s3api list-buckets --endpoint-url "$SUPABASE_S3_ENDPOINT" --query 'Buckets[].Name' --output text); do
+            aws s3 sync --only-show-errors --endpoint-url "$SUPABASE_S3_ENDPOINT" "s3://$b" "dump/storage/$b"
+          done
+          echo "FILES=yes" >> "$GITHUB_ENV"
+          echo "files: $(find dump/storage -type f | wc -l)"
+
+      - name: Encrypt (age, public key only)
+        run: |
+          stamp="$(date -u +%Y-%m-%dT%H%MZ)"
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          tar -czf - -C dump . | age -r "$BACKUP_AGE_RECIPIENT" -o "prospectus-db-$stamp.tar.gz.age"
+          sha256sum "prospectus-db-$stamp.tar.gz.age" > "prospectus-db-$stamp.tar.gz.age.sha256"
+          rm -rf dump # nothing readable outlives this step
+          wc -c prospectus-db-*
+
+      - name: Upload to the bucket
+        run: |
+          for f in "prospectus-db-$STAMP.tar.gz.age" "prospectus-db-$STAMP.tar.gz.age.sha256"; do
+            aws s3 cp --only-show-errors --endpoint-url "$S3_ENDPOINT" "$f" "s3://$S3_BUCKET/daily/$f"
+          done
+          # Read it back: an upload that did not land is a failed backup.
+          aws s3api head-object --endpoint-url "$S3_ENDPOINT" --bucket "$S3_BUCKET" \
+            --key "daily/prospectus-db-$STAMP.tar.gz.age" --query ContentLength --output text
+
+      - name: Uploaded files are in the backup
+        run: |
+          [ "$FILES" = yes ] || { echo "::error::uploaded files were not copied: add the four SUPABASE_S3_* secrets"; exit 1; }
+
+      - name: Learner accounts are in the backup
+        run: |
+          [ "$AUTH_USERS" = yes ] || { echo "::error::no auth.users rows: sign-in accounts are not backed up"; exit 1; }
+
+      # GitHub switches off scheduled workflows in a public repo after 60 days
+      # with no activity in it. Re-enabling this workflow every night counts as
+      # activity, so the nightly backup never silently stops.
+      - name: Keep the schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/db-backup.yml/enable" --silent || true
