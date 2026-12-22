@@ -53,7 +53,7 @@ concurrency:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       SUPABASE_CLI_VERSION: 2.122.1
       SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
@@ -72,6 +72,10 @@ jobs:
       SUPABASE_S3_ACCESS_KEY_ID: ${{ secrets.SUPABASE_S3_ACCESS_KEY_ID }}
       SUPABASE_S3_SECRET_ACCESS_KEY: ${{ secrets.SUPABASE_S3_SECRET_ACCESS_KEY }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Secrets are set (and the database address is masked)
         run: |
           missing=0
@@ -98,18 +102,14 @@ jobs:
 
       - name: Dump roles, schema and data
         run: |
-          mkdir -p dump
-          cli="npx --yes supabase@${SUPABASE_CLI_VERSION}"
-          $cli db dump --db-url "$SUPABASE_DB_URL" -f dump/roles.sql --role-only
-          $cli db dump --db-url "$SUPABASE_DB_URL" -f dump/schema.sql
-          $cli db dump --db-url "$SUPABASE_DB_URL" -f dump/data.sql --use-copy --data-only
+          ./dump.sh "$SUPABASE_DB_URL" dump
           wc -c dump/*.sql
 
       # A dump that "succeeds" with nothing in it is the failure this replaces
       # (the old job uploaded an empty schema folder for months), so check it.
       - name: The dump holds real data
         run: |
-          for f in roles schema data; do
+          for f in roles schema data history_schema history_data extras; do
             test -s "dump/$f.sql" || { echo "::error::dump/$f.sql is empty"; exit 1; }
           done
           grep -Eq 'CREATE TABLE .*"?public"?\."?programmes"? ' dump/schema.sql || { echo "::error::schema has no public.programmes"; exit 1; }
@@ -141,7 +141,7 @@ jobs:
           echo "STAMP=$stamp" >> "$GITHUB_ENV"
           tar -czf - -C dump . | age -r "$BACKUP_AGE_RECIPIENT" -o "prospectus-db-$stamp.tar.gz.age"
           sha256sum "prospectus-db-$stamp.tar.gz.age" > "prospectus-db-$stamp.tar.gz.age.sha256"
-          rm -rf dump # nothing readable outlives this step
+          rm -rf dump/storage # the restore test below needs only the database
           wc -c prospectus-db-*
 
       - name: Upload to the bucket
@@ -152,6 +152,30 @@ jobs:
           # Read it back: an upload that did not land is a failed backup.
           aws s3api head-object --endpoint-url "$S3_ENDPOINT" --bucket "$S3_BUCKET" \
             --key "daily/prospectus-db-$STAMP.tar.gz.age" --query ContentLength --output text
+
+      # A backup nobody has restored is a hope. Every run loads what it just
+      # took into an empty Supabase database on this runner and compares tables,
+      # row counts, access rules and permissions with the original. It comes
+      # after the upload, so a failure here never costs the night's backup.
+      # Restore errors can quote a row, and these logs are public: only the
+      # list of differences (names, never counts or contents) is printed.
+      - name: Restore it into an empty database
+        run: |
+          mkdir -p fresh && cd fresh
+          npx --yes "supabase@${SUPABASE_CLI_VERSION}" init --force > /dev/null
+          npx --yes "supabase@${SUPABASE_CLI_VERSION}" db start > /dev/null
+          cd ..
+          if ./restore.sh dump postgresql://postgres:postgres@127.0.0.1:54322/postgres > restore.log 2>&1; then
+            tail -1 restore.log
+          else
+            grep -E '^[<>] ' restore.log || grep -oE '[a-z_-]+\.sql:[0-9]+: ERROR' restore.log || true
+            echo "::error::the backup was saved, but restoring it failed or did not match (run restore.sh yourself to see the full message)"
+            exit 1
+          fi
+
+      - name: Nothing readable is left behind
+        if: always()
+        run: rm -rf dump restore.log
 
       - name: Uploaded files are in the backup
         run: |
