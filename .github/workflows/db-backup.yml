@@ -78,15 +78,7 @@ jobs:
 
       - name: Secrets are set (and the database address is masked)
         run: |
-          missing=0
-          for v in SUPABASE_DB_URL S3_ENDPOINT S3_BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION; do
-            [ -n "${!v}" ] || { echo "::error::$v is not set (README.md)"; missing=1; }
-          done
-          case "$BACKUP_AGE_RECIPIENT" in
-            age1*) ;;
-            *) echo "::error::BACKUP_AGE_RECIPIENT is not an age public key (README.md)"; missing=1 ;;
-          esac
-          [ "$missing" = 0 ] || exit 1
+          ./check-secrets.sh
           # The logs of a public repo are public: hide the host, user and
           # account ID even inside error messages.
           rest="${SUPABASE_DB_URL#*://}"; userinfo="${rest%@*}"; hostport="${rest##*@}"

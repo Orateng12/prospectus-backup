@@ -55,6 +55,10 @@ time. See `docs/ops/backup.md` there.
 
 A failed night shows as a failed run and GitHub emails you.
 
+If a secret is missing or looks wrong, the run stops in its first step and
+`check-secrets.sh` names the secret and says what to change. It never prints a
+value.
+
 ## Restore
 
 1. Download `daily/prospectus-db-<date>.tar.gz.age` and its `.sha256` from the
@@ -88,5 +92,6 @@ new tables to logged-out visitors by default, and a plain restore leaves them
 open; it also loses the rules on uploaded documents, the step that makes a
 profile at sign-up, and the record of which migrations have run.
 
-First tested 2026-12-22 against a copy of the schema with made-up data: 922
-checks matched. The live database's first test is the first green nightly run.
+Last rehearsed 2026-12-26 on a copy of the schema (82 migrations) with made-up
+accounts and one uploaded PDF: dump, encrypt, upload, download, decrypt and
+restore all worked, 835 checks matched and the PDF came back identical. The live database's first test is the first green nightly run.
