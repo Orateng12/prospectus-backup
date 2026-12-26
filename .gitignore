@@ -1,0 +1,7 @@
+dump/
+restore/
+fresh/
+*.age
+*.sha256
+*key*.txt
+restore.log
